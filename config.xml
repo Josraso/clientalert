@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<module>
+    <name>clientalert</name>
+    <displayName><![CDATA[Alertas de Cliente]]></displayName>
+    <version><![CDATA[1.3.0]]></version>
+    <description><![CDATA[Permite marcar clientes con alertas y mostrar notificaciones en sus pedidos, con detección de clientes relacionados y análisis de riesgo avanzado]]></description>
+    <author><![CDATA[TuNombre]]></author>
+    <tab><![CDATA[administration]]></tab>
+    <is_configurable>1</is_configurable>
+    <need_instance>0</need_instance>
+    <limited_countries></limited_countries>
+</module>
