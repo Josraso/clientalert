@@ -1,1298 +1,734 @@
 <?php
 /**
- * Módulo de Alertas de Cliente para PrestaShop
- * Versión mejorada con sistema de detección de clientes relacionados
+ * Alertas de cliente: notas sobre clientes que se ven en sus pedidos y
+ * detección automática de pedidos dudosos.
+ *
+ * Compatible con PrestaShop 1.7 a 9.
+ *
+ * @author josra
  */
-
 if (!defined('_PS_VERSION_')) {
     exit;
 }
 
-require_once dirname(__FILE__).'/classes/ClientAlertRisk.php';
+require_once dirname(__FILE__) . '/classes/ClientalertUpdater.php';
+require_once dirname(__FILE__) . '/classes/ClientAlertStore.php';
+require_once dirname(__FILE__) . '/classes/ClientAlertDetector.php';
 
-class ClientAlert extends Module
+class Clientalert extends Module
 {
+    const SCHEMA = 2;
+
+    /** @var bool */
+    protected static $orderShown = false;
+
+    /** @var int carrito ya avisado por correo (un carrito puede dividirse en varios pedidos) */
+    protected static $mailedCart = 0;
+
     public function __construct()
     {
         $this->name = 'clientalert';
         $this->tab = 'administration';
-        $this->version = '1.2.0';
-        $this->author = 'JosRaSo';
+        $this->version = '2.0.0';
+        $this->author = 'josra';
         $this->need_instance = 0;
         $this->bootstrap = true;
+        $this->ps_versions_compliancy = array('min' => '1.7.0.0', 'max' => _PS_VERSION_);
 
         parent::__construct();
 
         $this->displayName = $this->l('Alertas de Cliente');
-        $this->description = $this->l('Permite marcar clientes con alertas y mostrar notificaciones en sus pedidos, con detección de clientes relacionados');
-        $this->ps_versions_compliancy = ['min' => '1.7.0.0', 'max' => '8.99.99'];
+        $this->description = $this->l('Notas sobre clientes que se ven en sus pedidos y detección automática de pedidos dudosos');
+    }
+
+    public function getUpdater()
+    {
+        return new ClientalertUpdater($this);
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Instalación                                                         */
+    /* ------------------------------------------------------------------ */
+
+    public function getOwnHooks()
+    {
+        $hooks = array('displayAdminCustomers', 'actionValidateOrder', 'actionObjectCustomerDeleteAfter');
+        if ($this->hasNewOrderPage()) {
+            $hooks[] = 'displayAdminOrderTop';
+            $hooks[] = 'actionOrderGridDefinitionModifier';
+            $hooks[] = 'actionOrderGridQueryBuilderModifier';
+        } else {
+            $hooks[] = 'displayAdminOrder';
+            $hooks[] = 'actionAdminOrdersListingFieldsModifier';
+        }
+
+        return $hooks;
+    }
+
+    public function registerOwnHooks()
+    {
+        $ok = true;
+        foreach ($this->getOwnHooks() as $hook) {
+            if (!$this->isRegisteredInHook($hook)) {
+                $ok = $this->registerHook($hook) && $ok;
+            }
+        }
+
+        return $ok;
     }
 
     public function install()
     {
-        return parent::install() &&
-            $this->installDB() &&
-            $this->registerHook('displayAdminCustomers') &&
-            $this->registerHook('displayAdminOrder') && 
-            $this->registerHook('displayBackOfficeHeader') &&
-            $this->registerHook('displayAdminOrderTop') &&
-            // Hooks para detección de clientes relacionados
-            $this->registerHook('actionCustomerAccountAdd') &&
-            $this->registerHook('actionValidateOrder') &&
-            $this->registerHook('actionFrontControllerSetMedia');
+        return parent::install()
+            && $this->setUp()
+            && $this->getUpdater()->registerHooks();
     }
 
     public function uninstall()
     {
-        return parent::uninstall() && $this->uninstallDB();
+        $this->getUpdater()->notifyUninstall();
+        foreach (array('_UPD_TS', '_UPD_INFO', '_UPD_SU', '_UPD_LT', '_CFG', '_SCHEMA') as $key) {
+            Configuration::deleteByName('CLIENTALERT' . $key);
+        }
+
+        return parent::uninstall() && ClientAlertStore::drop();
     }
 
-    /**
-     * Exporta estadísticas en formato CSV
-     * 
-     * @return void
-     */
-    public function exportStatisticsCSV()
+    /** Tablas, ajustes y hooks. Sirve para instalar, para actualizar y para repararse si se sube por FTP. */
+    public function setUp()
     {
-        // Crear objeto de estadísticas
-        require_once dirname(__FILE__).'/classes/ClientAlertStats.php';
-        $statsObj = new ClientAlertStats(Db::getInstance(), $this->context);
-        $generalStats = $statsObj->getGeneralStats();
-        $relationStats = $statsObj->getRelationsStats();
-        $factorStats = $statsObj->getRiskFactorsStats();
-        $geoStats = $statsObj->getGeoDistribution();
-        
-        // Preparar datos para CSV
-        $data = [];
-        
-        // Información general
-        $data[] = ['ESTADÍSTICAS GENERALES - ' . Configuration::get('PS_SHOP_NAME')];
-        $data[] = ['Fecha de exportación', date('Y-m-d H:i:s')];
-        $data[] = [''];
-        
-        $data[] = ['Total alertas activas', $generalStats['total_alerts']];
-        $data[] = ['Total clientes analizados', $generalStats['total_customers_analyzed']];
-        $data[] = ['Porcentaje de alertas', $generalStats['alert_percentage'] . '%'];
-        $data[] = ['Puntuación media de riesgo', $generalStats['avg_risk_score']];
-        $data[] = ['Total relaciones detectadas', $generalStats['total_relations']];
-        $data[] = [''];
-        
-        // Distribución por nivel de riesgo
-        $data[] = ['NIVELES DE RIESGO'];
-        $data[] = ['Alto', $generalStats['risk_distribution']['high']];
-        $data[] = ['Medio', $generalStats['risk_distribution']['medium']];
-        $data[] = ['Bajo', $generalStats['risk_distribution']['low']];
-        $data[] = ['Ninguno', $generalStats['risk_distribution']['none']];
-        $data[] = [''];
-        
-        // Factores de riesgo
-        $data[] = ['FACTORES DE RIESGO'];
-        $data[] = ['Factor', 'Ocurrencias'];
-        foreach ($factorStats as $factor => $count) {
-            $data[] = [$factor, $count];
+        if (!ClientAlertStore::migrate()) {
+            return false;
         }
-        $data[] = [''];
-        
-        // Tipos de relaciones
-        $data[] = ['TIPOS DE RELACIONES'];
-        $data[] = ['Tipo', 'Cantidad'];
-        foreach ($relationStats['by_type'] as $type => $count) {
-            $friendlyType = $this->getFriendlyRelationType($type);
-            $data[] = [$friendlyType, $count];
-        }
-        $data[] = [''];
-        
-        // Distribución geográfica
-        if (!empty($geoStats)) {
-            $data[] = ['DISTRIBUCIÓN GEOGRÁFICA'];
-            $data[] = ['País', 'Código', 'Cantidad'];
-            foreach ($geoStats as $country) {
-                $data[] = [$country['name'], $country['iso_code'], $country['count']];
+        if (!Configuration::hasKey('CLIENTALERT_CFG', null, 0, 0)) {
+            $cfg = $this->getDefaults();
+            // Ajustes de correo de la 1.x
+            if (Configuration::hasKey('CLIENTALERT_MIN_SCORE_ALERT')) {
+                $cfg['mail'] = (int) Configuration::get('CLIENTALERT_EMAIL_NOTIFICATIONS');
+                $cfg['mail_to'] = (string) Configuration::get('CLIENTALERT_NOTIFICATION_EMAIL');
             }
+            $this->saveConfig($cfg);
         }
-        
-        // Generar CSV
-        $filename = 'estadisticas_alertas_' . date('Ymd_His') . '.csv';
-        
-        header('Content-Type: text/csv');
-        header('Content-Disposition: attachment; filename="' . $filename . '"');
-        header('Cache-Control: no-cache, no-store, must-revalidate');
-        header('Pragma: no-cache');
-        header('Expires: 0');
-        
-        $output = fopen('php://output', 'w');
-        
-        // Establecer la codificación UTF-8
-        fprintf($output, chr(0xEF).chr(0xBB).chr(0xBF)); // BOM para UTF-8
-        
-        foreach ($data as $row) {
-            fputcsv($output, $row, ';');
+        foreach (array('EMAIL_NOTIFICATIONS', 'NOTIFICATION_EMAIL', 'MIN_SCORE_ALERT', 'CONFIDENCE_THRESHOLD', 'AUTO_ACTIVATE_ALERTS') as $key) {
+            Configuration::deleteByName('CLIENTALERT_' . $key);
         }
-        
-        fclose($output);
-        exit;
+        $ok = $this->registerOwnHooks();
+        Configuration::updateGlobalValue('CLIENTALERT_SCHEMA', self::SCHEMA);
+
+        return $ok;
     }
 
-    /**
-     * Obtiene nombre amigable para tipo de relación
-     * 
-     * @param string $type Tipo de relación
-     * @return string Nombre amigable
-     */
-private function getFriendlyRelationType($type)
-{
-    $types = [
-        'ip_match' => 'Coincidencia de IP',
-        'fingerprint_match' => 'Mismo dispositivo/navegador',
-        'phone_match' => 'Coincidencia de teléfono',
-        'address_match' => 'Coincidencia de dirección',
-        'name_similarity' => 'Similitud en nombre',
-        'email_domain_match' => 'Mismo dominio de email',
-        'dni_match' => 'Documento de identidad (DNI) idéntico'
-    ];
-    
-    return isset($types[$type]) ? $types[$type] : $type;
-}
-
-    /**
-     * Instala la tabla en la base de datos
-     */
-    protected function installDB()
+    protected function ensureReady()
     {
-        $return = true;
-        $sql = 'CREATE TABLE IF NOT EXISTS `' . _DB_PREFIX_ . 'customer_alert` (
-            `id_customer` int(10) unsigned NOT NULL,
-            `has_alert` tinyint(1) NOT NULL DEFAULT 0,
-            `alert_message` text,
-            `risk_score` int(11) DEFAULT 0,
-            `risk_level` varchar(20) DEFAULT NULL,
-            `risk_factors` text,
-            `ip_address` varchar(45) DEFAULT NULL,
-            `browser_fingerprint` varchar(255) DEFAULT NULL,
-            `confirmed_fraud` tinyint(1) DEFAULT NULL,
-            `date_add` datetime NOT NULL,
-            `date_upd` datetime NOT NULL,
-            PRIMARY KEY (`id_customer`)
-        ) ENGINE=' . _MYSQL_ENGINE_ . ' DEFAULT CHARSET=utf8mb4;';
-
-        $return &= Db::getInstance()->execute($sql);
-
-        // Crear tabla para relaciones entre clientes
-        $sql = 'CREATE TABLE IF NOT EXISTS `' . _DB_PREFIX_ . 'customer_alert_relation` (
-            `id_relation` int(10) unsigned NOT NULL AUTO_INCREMENT,
-            `id_customer` int(10) unsigned NOT NULL,
-            `id_related_customer` int(10) unsigned NOT NULL,
-            `relation_type` varchar(50) NOT NULL,
-            `confidence` int(3) NOT NULL DEFAULT 0,
-            `date_add` datetime NOT NULL,
-            PRIMARY KEY (`id_relation`),
-            KEY `id_customer` (`id_customer`),
-            KEY `id_related_customer` (`id_related_customer`)
-        ) ENGINE=' . _MYSQL_ENGINE_ . ' DEFAULT CHARSET=utf8mb4;';
-
-        $return &= Db::getInstance()->execute($sql);
-
-        // Valores de configuración por defecto
-        Configuration::updateValue('CLIENTALERT_EMAIL_NOTIFICATIONS', 0);
-        Configuration::updateValue('CLIENTALERT_NOTIFICATION_EMAIL', '');
-        Configuration::updateValue('CLIENTALERT_MIN_SCORE_ALERT', 30);
-
-        return $return;
+        return (int) Configuration::getGlobalValue('CLIENTALERT_SCHEMA') === self::SCHEMA || $this->setUp();
     }
 
-    /**
-     * Desinstala la tabla de la base de datos
-     */
-    protected function uninstallDB()
+    protected function hasNewOrderPage()
     {
-        $sql = 'DROP TABLE IF EXISTS `' . _DB_PREFIX_ . 'customer_alert`';
-        $result = Db::getInstance()->execute($sql);
-        
-        $sql = 'DROP TABLE IF EXISTS `' . _DB_PREFIX_ . 'customer_alert_relation`';
-        $result &= Db::getInstance()->execute($sql);
-        
-        // Eliminar configuraciones
-        Configuration::deleteByName('CLIENTALERT_EMAIL_NOTIFICATIONS');
-        Configuration::deleteByName('CLIENTALERT_NOTIFICATION_EMAIL');
-        Configuration::deleteByName('CLIENTALERT_MIN_SCORE_ALERT');
-        
-        return $result;
+        return version_compare(_PS_VERSION_, '1.7.7.0', '>=');
     }
 
-    /**
-     * Hook para incluir CSS y JS en el backoffice
-     */
-    public function hookDisplayBackOfficeHeader()
+    /* ------------------------------------------------------------------ */
+    /* Ajustes                                                             */
+    /* ------------------------------------------------------------------ */
+
+    protected function getDefaults()
     {
-        $controller = $this->context->controller->controller_name;
-        
-        // Cargar en páginas relevantes
-        if (in_array($controller, ['AdminCustomers', 'AdminOrders', 'AdminModules'])) {
-            $this->context->controller->addCSS($this->_path . 'views/css/clientalert.css');
-            
-            // Cargar JS solo en la página de configuración del módulo
-            if ($controller == 'AdminModules' && Tools::getValue('configure') == $this->name) {
-                $this->context->controller->addJS($this->_path . 'views/js/clientalert-admin.js');
-                // Añadir Chart.js para las estadísticas
-                $this->context->controller->addJS('https://cdn.jsdelivr.net/npm/chart.js@2.9.4/dist/Chart.min.js');
-            }
-        }
+        return array(
+            'auto' => 1,
+            'amount' => 300,
+            'accounts' => 3,
+            'days' => 90,
+            'failed' => 2,
+            'states' => array_values(array_filter(array((int) Configuration::get('PS_OS_CANCELED'), (int) Configuration::get('PS_OS_ERROR')))),
+            'burst' => 3,
+            'countries' => 1,
+            'groups' => array(),
+            'mail' => 1,
+            'mail_to' => '',
+        );
     }
 
-    /**
-     * Hook para incluir JS en el front-office para recoger fingerprint
-     */
-    public function hookActionFrontControllerSetMedia($params)
+    public function getConfig()
     {
-        if ($this->context->controller->php_self == 'authentication' ||
-            $this->context->controller->php_self == 'order-confirmation' ||
-            $this->context->controller->php_self == 'order') {
-            $this->context->controller->registerJavascript(
-                'clientalert-fingerprint',
-                'modules/'.$this->name.'/views/js/fingerprint.js',
-                ['position' => 'bottom', 'priority' => 150]
-            );
-        }
+        $saved = json_decode((string) Configuration::getGlobalValue('CLIENTALERT_CFG'), true);
+
+        return array_merge($this->getDefaults(), is_array($saved) ? $saved : array());
     }
 
-    /**
-     * Hook para mostrar el panel de alerta en la ficha del cliente
-     */
-    public function hookDisplayAdminCustomers($params)
+    protected function saveConfig(array $cfg)
     {
-        if (!isset($params['id_customer'])) {
-            return '';
-        }
-
-        $id_customer = (int)$params['id_customer'];
-        
-        // Procesar el formulario si se envió
-        $saved = false;
-        $error = false;
-        
-        if (Tools::isSubmit('submit_client_alert')) {
-            $hasAlert = (int)Tools::getValue('has_alert');
-            $alertMessage = pSQL(Tools::getValue('alert_message', ''));
-            
-            $saved = $this->saveClientAlert($id_customer, $hasAlert, $alertMessage, Tools::getRemoteAddr());
-            
-            if (!$saved) {
-                $error = true;
-            }
-        }
-        
-        // Obtener datos de alerta del cliente
-        $current_alert = $this->getClientAlertData($id_customer);
-        
-        // Obtener relaciones con otros clientes
-        $relations = $this->getCustomerRelations($id_customer);
-        
-        $this->context->smarty->assign([
-            'id_customer' => $id_customer,
-            'has_alert' => $current_alert['has_alert'],
-            'alert_message' => $current_alert['alert_message'],
-            'risk_score' => isset($current_alert['risk_score']) ? $current_alert['risk_score'] : 0,
-            'risk_level' => isset($current_alert['risk_level']) ? $current_alert['risk_level'] : '',
-            'risk_factors' => isset($current_alert['risk_factors']) ? $current_alert['risk_factors'] : '',
-            'customer_relations' => $relations,
-            'client_alert_saved' => $saved,
-            'client_alert_error' => $error,
-            'current_url' => $_SERVER['REQUEST_URI'],
-            'link' => $this->context->link
-        ]);
-        
-        return $this->display(__FILE__, 'views/templates/admin/customer_alert.tpl');
+        return Configuration::updateGlobalValue('CLIENTALERT_CFG', json_encode($cfg));
     }
 
-    /**
-     * Hook para mostrar la alerta en la parte superior de la página de pedido
-     */
-    public function hookDisplayAdminOrderTop($params)
+    public function getReasons()
     {
-        // Este hook se ejecuta en la parte superior de la página de pedido
-        return $this->displayOrderAlert($params);
+        return array(
+            'impago' => $this->l('Impago'),
+            'fraude' => $this->l('Fraude'),
+            'devoluciones' => $this->l('Devoluciones o pedidos rechazados'),
+            'entrega' => $this->l('Problemas de dirección o entrega'),
+            'especial' => $this->l('Trato especial'),
+            'otro' => $this->l('Otro'),
+        );
     }
 
-    /**
-     * Hook para mostrar la alerta en la página de pedido (posición antigua)
-     * Mantenemos este hook por compatibilidad
-     */
-    public function hookDisplayAdminOrder($params)
-    {
-        // La versión 1.7.7+ ya tiene el hook DisplayAdminOrderTop
-        // Verificamos si ya se mostró la alerta arriba para no mostrarla dos veces
-        $controller = $this->context->controller->controller_name;
-        if ($controller == 'AdminOrders' && method_exists($this->context->controller, 'isPrestaShop177')) {
-            if ($this->context->controller->isPrestaShop177()) {
-                return ''; // La alerta ya se mostrará arriba en PS 1.7.7+
-            }
-        }
-        
-        // Para versiones anteriores o si no podemos detectar, mostramos aquí
-        return $this->displayOrderAlert($params);
-    }
-    
-    /**
-     * Función común para mostrar la alerta en páginas de pedido
-     */
-    protected function displayOrderAlert($params)
-    {
-        $id_order = 0;
-        
-        // Compatibilidad con diferentes versiones de PS
-        if (isset($params['id_order'])) {
-            $id_order = (int)$params['id_order'];
-        } else {
-            $id_order = (int)Tools::getValue('id_order');
-        }
-        
-        if (!$id_order) {
-            return '';
-        }
-        
-        // Obtener cliente del pedido
-        $order = new Order($id_order);
-        $id_customer = (int)$order->id_customer;
-        
-        // Verificar si tiene alerta
-        $current_alert = $this->getClientAlertData($id_customer);
-        
-        if (!$current_alert['has_alert']) {
-            // Verificar si es un cliente con relaciones a clientes alertados
-            $related_alerts = $this->getRelatedCustomerAlerts($id_customer);
-            if (empty($related_alerts)) {
-                return '';
-            }
-            
-            // Si hay relaciones, mostrar alerta especial
-            $customer = new Customer($id_customer);
-            
-            $this->context->smarty->assign([
-                'customer_name' => $customer->firstname . ' ' . $customer->lastname,
-                'customer_id' => $id_customer,
-                'alert_message' => $this->l('Este cliente podría estar relacionado con clientes marcados con alertas'),
-                'related_alerts' => $related_alerts,
-                'is_related_alert' => true,
-                'link' => $this->context->link
-            ]);
-            
-            return $this->display(__FILE__, 'views/templates/admin/order_alert.tpl');
-        }
-        
-        // Obtener datos del cliente
-        $customer = new Customer($id_customer);
-        
-        $this->context->smarty->assign([
-            'customer_name' => $customer->firstname . ' ' . $customer->lastname,
-			'customer_id' => $id_customer,
-            'alert_message' => $current_alert['alert_message'],
-            'is_related_alert' => false,
-            'risk_level' => isset($current_alert['risk_level']) ? $current_alert['risk_level'] : '',
-            'risk_score' => isset($current_alert['risk_score']) ? $current_alert['risk_score'] : 0,
-            'link' => $this->context->link
-        ]);
-        
-        return $this->display(__FILE__, 'views/templates/admin/order_alert.tpl');
-    }
-    
-    /**
-     * Hook para analizar nuevo cliente
-     */
-    public function hookActionCustomerAccountAdd($params)
-    {
-        if (isset($params['newCustomer'])) {
-            $newCustomer = $params['newCustomer'];
-            
-            // Obtener la dirección IP y el fingerprint
-            $ip = Tools::getRemoteAddr();
-            $fingerprint = isset($_COOKIE['browser_fingerprint']) ? pSQL($_COOKIE['browser_fingerprint']) : null;
-            
-            // Analizar riesgo del nuevo cliente
-            $riskAnalyzer = new ClientAlertRisk(Db::getInstance(), $this->context);
-            $riskResult = $riskAnalyzer->calculateRiskScore($newCustomer, $ip, $fingerprint);
-            
-            // Obtener umbral mínimo de puntuación para alertar
-            $minScoreAlert = (int)Configuration::get('CLIENTALERT_MIN_SCORE_ALERT', 30);
-            
-            // Si el riesgo supera el umbral, crear alerta automática
-            if ($riskResult['score'] >= $minScoreAlert) {
-                $alertMessage = $this->l('ALERTA AUTOMÁTICA: Cliente con nivel de riesgo ') . 
-                               $riskResult['risk_level'] . ' (' . 
-                               implode(', ', $riskResult['factors']) . ')';
-                
-                $this->saveClientAlert(
-                    $newCustomer->id, 
-                    1, 
-                    $alertMessage, 
-                    $ip, 
-                    $fingerprint,
-                    $riskResult['score'],
-                    $riskResult['risk_level'],
-                    implode(', ', $riskResult['factors'])
-                );
-                
-                // Guardar relaciones detectadas
-                if (isset($riskResult['relations']) && !empty($riskResult['relations'])) {
-                    foreach ($riskResult['relations'] as $relation) {
-                        $this->saveCustomerRelation(
-                            $newCustomer->id,
-                            $relation['id_customer'],
-                            $relation['type'],
-                            $relation['confidence']
-                        );
-                    }
-                }
-                
-                // Enviar notificación al administrador si está activada
-                if ((int)Configuration::get('CLIENTALERT_EMAIL_NOTIFICATIONS', 0)) {
-                    $this->sendAlertNotification(
-                        $newCustomer, 
-                        $alertMessage, 
-                        $riskResult['risk_level']
-                    );
-                }
-            } else {
-                // Incluso si el riesgo es bajo, almacenamos la puntuación
-                $this->saveRiskData(
-                    $newCustomer->id,
-                    $riskResult['score'],
-                    $riskResult['risk_level'],
-                    implode(', ', $riskResult['factors']),
-                    $ip,
-                    $fingerprint
-                );
-                
-                // Guardar relaciones detectadas para futura referencia
-                if (isset($riskResult['relations']) && !empty($riskResult['relations'])) {
-                    foreach ($riskResult['relations'] as $relation) {
-                        $this->saveCustomerRelation(
-                            $newCustomer->id,
-                            $relation['id_customer'],
-                            $relation['type'],
-                            $relation['confidence']
-                        );
-                    }
-                }
-            }
-        }
-    }
-    
-    /**
-     * Hook tras crear un objeto cliente
-     * Este método es necesario porque registramos el hook en install()
-     */
-    public function hookActionObjectCustomerAddAfter($params)
-    {
-        // Este hook ya está cubierto por actionCustomerAccountAdd, 
-        // así que podemos dejarlo vacío o simplemente llamar al otro método
-        if (isset($params['object']) && $params['object'] instanceof Customer) {
-            $this->hookActionCustomerAccountAdd(['newCustomer' => $params['object']]);
-        }
-    }
-    
-    /**
-     * Hook para analizar pedido nuevo
-     */
+    /* ------------------------------------------------------------------ */
+    /* Detección al entrar un pedido                                       */
+    /* ------------------------------------------------------------------ */
+
     public function hookActionValidateOrder($params)
     {
-        $order = $params['order'];
-        $cart = $params['cart'];
-        $customer = new Customer($cart->id_customer);
-        
-        // Si el cliente ya tiene una alerta, no es necesario hacer más comprobaciones
-        $current_alert = $this->getClientAlertData($customer->id);
-        if ($current_alert['has_alert']) {
+        // Un fallo aquí nunca debe estropear la compra
+        try {
+            if (isset($params['order']) && Validate::isLoadedObject($params['order'])) {
+                $this->checkOrder($params['order']);
+            }
+        } catch (Exception $e) {
+            $this->logError($e->getMessage());
+        } catch (Throwable $e) {
+            $this->logError($e->getMessage());
+        }
+    }
+
+    protected function logError($message)
+    {
+        PrestaShopLogger::addLog('clientalert: no se pudo analizar el pedido: ' . $message, 3);
+    }
+
+    protected function checkOrder($order)
+    {
+        // Los pedidos que crea un empleado desde el panel ya los está viendo una persona
+        $employee = $this->context->employee;
+        if (($employee && $employee->id) || !$this->ensureReady()) {
             return;
         }
-        
-        // Obtener la dirección IP y el fingerprint
-        $ip = Tools::getRemoteAddr();
-        $fingerprint = isset($_COOKIE['browser_fingerprint']) ? pSQL($_COOKIE['browser_fingerprint']) : null;
-        
-        // Analizar riesgo al realizar el pedido
-        $riskAnalyzer = new ClientAlertRisk(Db::getInstance(), $this->context);
-        $riskResult = $riskAnalyzer->calculateRiskScore($customer, $ip, $fingerprint);
-        
-        // Actualizar los datos de riesgo
-        $this->saveRiskData(
-            $customer->id,
-            $riskResult['score'],
-            $riskResult['risk_level'],
-            implode(', ', $riskResult['factors']),
-            $ip,
-            $fingerprint
-        );
-        
-        // Obtener umbral mínimo de puntuación para alertar
-        $minScoreAlert = (int)Configuration::get('CLIENTALERT_MIN_SCORE_ALERT', 30);
-        
-        // Si el riesgo supera el umbral, crear alerta automática
-        if ($riskResult['score'] >= $minScoreAlert) {
-            $alertMessage = $this->l('ALERTA AUTOMÁTICA EN PEDIDO: Cliente con nivel de riesgo alto ') . 
-                          '(' . implode(', ', $riskResult['factors']) . ')';
-            
-            $this->saveClientAlert(
-                $customer->id, 
-                1, 
-                $alertMessage, 
-                $ip, 
-                $fingerprint,
-                $riskResult['score'],
-                $riskResult['risk_level'],
-                implode(', ', $riskResult['factors'])
-            );
-            
-            // Guardar relaciones detectadas
-            if (isset($riskResult['relations']) && !empty($riskResult['relations'])) {
-                foreach ($riskResult['relations'] as $relation) {
-                    $this->saveCustomerRelation(
-                        $customer->id,
-                        $relation['id_customer'],
-                        $relation['type'],
-                        $relation['confidence']
-                    );
-                }
+        $customer = new Customer((int) $order->id_customer);
+        if (!Validate::isLoadedObject($customer)) {
+            return;
+        }
+
+        $cfg = $this->getConfig();
+        $note = ClientAlertStore::getNote($customer->id);
+        $signals = array();
+        if ($cfg['auto'] && empty($note['has_alert'])
+            && !in_array((int) $customer->id_default_group, array_map('intval', $cfg['groups']), true)
+            && !ClientAlertStore::getNoteByEmail($customer->email, 'trusted')) {
+            $addresses = array();
+            foreach (array($order->id_address_delivery, $order->id_address_invoice) as $idAddress) {
+                $addresses[] = get_object_vars(new Address((int) $idAddress));
             }
-            
-            // Enviar notificación al administrador si está activada
-            if ((int)Configuration::get('CLIENTALERT_EMAIL_NOTIFICATIONS', 0)) {
-                $this->sendAlertNotification(
-                    $customer, 
-                    $alertMessage . ' - ' . $this->l('Pedido #') . $order->id, 
-                    $riskResult['risk_level']
-                );
+            $rate = (float) $order->conversion_rate;
+            $detector = new ClientAlertDetector($cfg);
+            $signals = $detector->analyze(array(
+                'id_order' => (int) $order->id,
+                'id_cart' => (int) $order->id_cart,
+                'id_customer' => (int) $customer->id,
+                'email' => $customer->email,
+                'total' => (float) $order->total_paid_tax_incl / ($rate > 0 ? $rate : 1),
+                'addresses' => $addresses,
+            ));
+            if ($signals) {
+                ClientAlertStore::addOrderAlert($order->id, $customer->id, $signals);
             }
         }
+
+        if ($cfg['mail'] && self::$mailedCart !== (int) $order->id_cart && ($signals || !empty($note['has_alert']))) {
+            self::$mailedCart = (int) $order->id_cart;
+            $this->sendMail($order, $customer, $signals, $note, $cfg);
+        }
     }
-    
-    /**
-     * Guarda la alerta de un cliente
-     */
-    protected function saveClientAlert($idCustomer, $hasAlert, $alertMessage, $ip = null, $fingerprint = null, $riskScore = 0, $riskLevel = '', $riskFactors = '')
+
+    /** Señales en frases que entiende cualquiera */
+    public function describe(array $signals)
     {
-        $idCustomer = (int)$idCustomer;
-        
-        // Verificar si ya existe un registro para este cliente
-        $exists = Db::getInstance()->getValue(
-            'SELECT 1 FROM `' . _DB_PREFIX_ . 'customer_alert` WHERE id_customer = ' . $idCustomer
+        $by = array(
+            'email' => $this->l('el correo'),
+            'dni' => $this->l('el DNI/NIF'),
+            'phone' => $this->l('el teléfono'),
+            'address' => $this->l('la dirección'),
         );
-        
-        if ($exists) {
-            // Actualizar registro existente
-            return Db::getInstance()->update(
-                'customer_alert',
-                [
-                    'has_alert' => $hasAlert,
-                    'alert_message' => $alertMessage,
-                    'risk_score' => (int)$riskScore,
-                    'risk_level' => pSQL($riskLevel),
-                    'risk_factors' => pSQL($riskFactors),
-                    'ip_address' => pSQL($ip),
-                    'browser_fingerprint' => pSQL($fingerprint),
-                    'date_upd' => date('Y-m-d H:i:s')
-                ],
-                'id_customer = ' . $idCustomer
-            );
-        } else {
-            // Crear nuevo registro
-            return Db::getInstance()->insert(
-                'customer_alert',
-                [
-                    'id_customer' => $idCustomer,
-                    'has_alert' => $hasAlert,
-                    'alert_message' => $alertMessage,
-                    'risk_score' => (int)$riskScore,
-                    'risk_level' => pSQL($riskLevel),
-                    'risk_factors' => pSQL($riskFactors),
-                    'ip_address' => pSQL($ip),
-                    'browser_fingerprint' => pSQL($fingerprint),
-                    'date_add' => date('Y-m-d H:i:s'),
-                    'date_upd' => date('Y-m-d H:i:s')
-                ]
-            );
-        }
-    }
-    
-    /**
-     * Guarda solo los datos de riesgo sin modificar la alerta
-     */
-    protected function saveRiskData($idCustomer, $riskScore, $riskLevel, $riskFactors, $ip = null, $fingerprint = null)
-    {
-        $idCustomer = (int)$idCustomer;
-        
-        // Verificar si ya existe un registro para este cliente
-        $exists = Db::getInstance()->getValue(
-            'SELECT 1 FROM `' . _DB_PREFIX_ . 'customer_alert` WHERE id_customer = ' . $idCustomer
-        );
-        
-        if ($exists) {
-            // Actualizar registro existente
-            return Db::getInstance()->update(
-                'customer_alert',
-                [
-                    'risk_score' => (int)$riskScore,
-                    'risk_level' => pSQL($riskLevel),
-                    'risk_factors' => pSQL($riskFactors),
-                    'ip_address' => pSQL($ip),
-                    'browser_fingerprint' => pSQL($fingerprint),
-                    'date_upd' => date('Y-m-d H:i:s')
-                ],
-                'id_customer = ' . $idCustomer
-            );
-        } else {
-            // Crear nuevo registro
-            return Db::getInstance()->insert(
-                'customer_alert',
-                [
-                    'id_customer' => $idCustomer,
-                    'has_alert' => 0,
-                    'alert_message' => '',
-                    'risk_score' => (int)$riskScore,
-                    'risk_level' => pSQL($riskLevel),
-                    'risk_factors' => pSQL($riskFactors),
-                    'ip_address' => pSQL($ip),
-                    'browser_fingerprint' => pSQL($fingerprint),
-                    'date_add' => date('Y-m-d H:i:s'),
-                    'date_upd' => date('Y-m-d H:i:s')
-                ]
-            );
-        }
-    }
-    
-    /**
-     * Guardar relación entre clientes
-     */
-    protected function saveCustomerRelation($idCustomer, $idRelatedCustomer, $relationType, $confidence = 50)
-    {
-        $idCustomer = (int)$idCustomer;
-        $idRelatedCustomer = (int)$idRelatedCustomer;
-        
-        // Evitar guardar relación con uno mismo
-        if ($idCustomer == $idRelatedCustomer) {
-            return false;
-        }
-        
-        // Verificar si ya existe esta relación
-        $exists = Db::getInstance()->getValue(
-            'SELECT 1 FROM `' . _DB_PREFIX_ . 'customer_alert_relation` 
-             WHERE id_customer = ' . $idCustomer . ' 
-             AND id_related_customer = ' . $idRelatedCustomer . '
-             AND relation_type = "' . pSQL($relationType) . '"'
-        );
-        
-        if ($exists) {
-            // Actualizar confianza si ya existe
-            return Db::getInstance()->update(
-                'customer_alert_relation',
-                [
-                    'confidence' => (int)$confidence,
-                    'date_add' => date('Y-m-d H:i:s')
-                ],
-                'id_customer = ' . $idCustomer . ' 
-                 AND id_related_customer = ' . $idRelatedCustomer . '
-                 AND relation_type = "' . pSQL($relationType) . '"'
-            );
-        } else {
-            // Crear nueva relación
-            return Db::getInstance()->insert(
-                'customer_alert_relation',
-                [
-                    'id_customer' => $idCustomer,
-                    'id_related_customer' => $idRelatedCustomer,
-                    'relation_type' => pSQL($relationType),
-                    'confidence' => (int)$confidence,
-                    'date_add' => date('Y-m-d H:i:s')
-                ]
-            );
-        }
-    }
-    
-    /**
-     * Obtiene los datos de alerta de un cliente
-     */
-    protected function getClientAlertData($idCustomer)
-    {
-        $idCustomer = (int)$idCustomer;
-        
-        $sql = 'SELECT * FROM `' . _DB_PREFIX_ . 'customer_alert` 
-                WHERE id_customer = ' . $idCustomer;
-        $result = Db::getInstance()->getRow($sql);
-        
-        if (!$result) {
-            return array(
-                'has_alert' => false,
-                'alert_message' => '',
-                'risk_score' => 0,
-                'risk_level' => '',
-                'risk_factors' => '',
-                'confirmed_fraud' => null
-            );
-        }
-        
-        return array(
-            'has_alert' => (bool)$result['has_alert'],
-            'alert_message' => $result['alert_message'],
-            'risk_score' => (int)$result['risk_score'],
-            'risk_level' => $result['risk_level'],
-            'risk_factors' => $result['risk_factors'],
-            'ip_address' => $result['ip_address'],
-            'browser_fingerprint' => $result['browser_fingerprint'],
-            'confirmed_fraud' => isset($result['confirmed_fraud']) ? $result['confirmed_fraud'] : null
-        );
-    }
-    
-    /**
-     * Obtiene las relaciones de un cliente
-     */
-    protected function getCustomerRelations($idCustomer)
-    {
-        $idCustomer = (int)$idCustomer;
-        
-        $sql = 'SELECT r.*, c.firstname, c.lastname, c.email, ca.has_alert, ca.alert_message
-                FROM `' . _DB_PREFIX_ . 'customer_alert_relation` r
-                JOIN `' . _DB_PREFIX_ . 'customer` c ON r.id_related_customer = c.id_customer
-                LEFT JOIN `' . _DB_PREFIX_ . 'customer_alert` ca ON c.id_customer = ca.id_customer
-                WHERE r.id_customer = ' . $idCustomer . '
-                ORDER BY r.confidence DESC';
-        
-        $results = Db::getInstance()->executeS($sql);
-        
-        if (!$results) {
-            return [];
-        }
-        
-        return $results;
-    }
-    
-    /**
-     * Obtiene alertas de clientes relacionados
-     */
-    protected function getRelatedCustomerAlerts($idCustomer)
-    {
-        $idCustomer = (int)$idCustomer;
-        
-        $sql = 'SELECT r.*, c.firstname, c.lastname, c.email, ca.alert_message
-                FROM `' . _DB_PREFIX_ . 'customer_alert_relation` r
-                JOIN `' . _DB_PREFIX_ . 'customer` c ON r.id_related_customer = c.id_customer
-                JOIN `' . _DB_PREFIX_ . 'customer_alert` ca ON c.id_customer = ca.id_customer
-                WHERE r.id_customer = ' . $idCustomer . '
-                AND ca.has_alert = 1
-                ORDER BY r.confidence DESC';
-        
-        $results = Db::getInstance()->executeS($sql);
-        
-        if (!$results) {
-            return [];
-        }
-        
-        return $results;
-    }
-    
-    /**
-     * Envía una notificación por email al administrador
-     */
-    protected function sendAlertNotification($customer, $alertMessage, $riskLevel)
-    {
-        // Verificar si las notificaciones están activadas
-        if (!(int)Configuration::get('CLIENTALERT_EMAIL_NOTIFICATIONS', 0)) {
-            return false;
-        }
-        
-        // Obtener email para notificaciones
-        $email = Configuration::get('CLIENTALERT_NOTIFICATION_EMAIL');
-        
-        // Si no hay email configurado, usar el de la tienda
-        if (empty($email)) {
-            $emails = explode(',', Configuration::get('PS_SHOP_EMAIL'));
-            $email = trim($emails[0]);
-            
-            // Si sigue sin haber email, usar el del primer empleado
-            if (empty($email)) {
-                $employees = Employee::getEmployeesByProfile(1, true);
-                if (!empty($employees) && isset($employees[0]['email'])) {
-                    $email = $employees[0]['email'];
-                }
+        $lines = array();
+        foreach ($signals as $signal) {
+            $fields = array();
+            foreach (isset($signal['by']) ? $signal['by'] : array() as $field) {
+                $fields[] = isset($by[$field]) ? $by[$field] : $field;
+            }
+            $fields = implode(', ', $fields);
+            $n = isset($signal['n']) ? (int) $signal['n'] : 0;
+            $line = array('text' => '', 'id_customer' => 0);
+            switch ($signal['code']) {
+                case 'marked':
+                    $line['id_customer'] = (int) $signal['id_customer'];
+                    $line['text'] = sprintf($this->l('Coincide con un cliente marcado (nº %1$d) en: %2$s.'), $line['id_customer'], $fields);
+                    break;
+                case 'accounts':
+                    $line['text'] = sprintf($this->l('Han comprado con %1$d correos distintos usando el mismo dato en los últimos %2$d días: %3$s.'), $n, (int) $signal['days'], $fields);
+                    break;
+                case 'failed':
+                    $line['text'] = sprintf($this->l('Tiene %d pedidos cancelados o fallidos en el último año.'), $n);
+                    break;
+                case 'first_big':
+                    $line['text'] = $this->l('Es su primer pedido y es de importe alto.');
+                    break;
+                case 'burst':
+                    $line['text'] = sprintf($this->l('Ha hecho %d pedidos en 24 horas.'), $n);
+                    break;
+                case 'countries':
+                    $line['text'] = $this->l('El país de entrega y el de facturación son distintos.');
+                    break;
+            }
+            if ($line['text'] !== '') {
+                $lines[] = $line;
             }
         }
-        
-        if (empty($email)) {
-            return false;
+
+        return $lines;
+    }
+
+    protected function sendMail($order, $customer, array $signals, array $note, array $cfg)
+    {
+        $lines = array();
+        if (!empty($note['has_alert'])) {
+            $reasons = $this->getReasons();
+            $lines[] = sprintf($this->l('Cliente marcado: %s.'), isset($reasons[$note['reason']]) ? $reasons[$note['reason']] : $note['reason'])
+                . ' ' . $note['alert_message'];
         }
-        
-        $subject = '[' . Configuration::get('PS_SHOP_NAME') . '] ' . 
-                   $this->l('Alerta: Cliente con riesgo ') . strtoupper($riskLevel);
-        
-        $templateVars = [
-            '{shop_name}' => Configuration::get('PS_SHOP_NAME'),
-            '{customer_name}' => $customer->firstname . ' ' . $customer->lastname,
-            '{customer_email}' => $customer->email,
-            '{customer_id}' => $customer->id,
-            '{alert_message}' => $alertMessage,
-            '{risk_level}' => strtoupper($riskLevel),
-            '{customer_url}' => $this->context->link->getAdminLink('AdminCustomers', true, [], ['viewcustomer' => 1, 'id_customer' => (int)$customer->id])
-        ];
-        
-        return Mail::send(
-            (int)Configuration::get('PS_LANG_DEFAULT'),
-            'alert_notification',
-            $subject,
-            $templateVars,
-            $email,
+        foreach ($this->describe($signals) as $line) {
+            $lines[] = $line['text'];
+        }
+        $html = '';
+        foreach ($lines as $line) {
+            $html .= '<li>' . Tools::safeOutput($line) . '</li>';
+        }
+
+        $to = Validate::isEmail($cfg['mail_to']) ? $cfg['mail_to'] : Configuration::get('PS_SHOP_EMAIL');
+        $sent = Mail::Send(
+            (int) Configuration::get('PS_LANG_DEFAULT'),
+            'clientalert_aviso',
+            sprintf($this->l('Revisa el pedido %1$s (nº %2$d)'), $order->reference, (int) $order->id),
+            array(
+                '{pedido}' => (int) $order->id,
+                '{referencia}' => Tools::safeOutput($order->reference),
+                '{cliente}' => Tools::safeOutput($customer->firstname . ' ' . $customer->lastname),
+                '{correo}' => Tools::safeOutput($customer->email),
+                '{motivos_html}' => $html,
+                '{motivos_txt}' => '- ' . implode("\n- ", $lines),
+            ),
+            $to,
             null,
             null,
             null,
             null,
             null,
-            dirname(__FILE__).'/mails/',
+            dirname(__FILE__) . '/mails/',
             false,
-            (int)$this->context->shop->id
+            (int) $order->id_shop
         );
-    }
-    
-    /**
- * Renderiza la página de configuración del módulo
- */
-public function getContent()
-{
-    $output = '';
-    
-    // Obtener pestaña actual para navegación
-    $currentTab = Tools::getValue('current_tab', 'tab-alerts');
-    
-    // Obtener página actual para paginación
-    $currentPage = (int)Tools::getValue('page', 1);
-    if ($currentPage < 1) {
-        $currentPage = 1;
-    }
-    
-    // Ver relaciones de un cliente específico
-    if (Tools::isSubmit('view_relations') && $idCustomer = (int)Tools::getValue('id_customer')) {
-        $customer = new Customer($idCustomer);
-        if (Validate::isLoadedObject($customer)) {
-            $relations = $this->getCustomerRelations($idCustomer);
-            
-            $this->context->smarty->assign([
-                'viewing_relations' => true,
-                'relation_customer' => [
-                    'id' => $customer->id,
-                    'name' => $customer->firstname . ' ' . $customer->lastname,
-                    'email' => $customer->email
-                ],
-                'relations' => $relations,
-                'back_url' => $this->context->link->getAdminLink('AdminModules') . '&configure=' . $this->name,
-                'link' => $this->context->link,
-                'current_url' => $this->context->link->getAdminLink('AdminModules') . '&configure=' . $this->name
-            ]);
-            
-            // Renderizar la plantilla de relaciones
-            $output .= $this->display(__FILE__, 'views/templates/admin/customer_relations.tpl');
-            return $output;
+        if (!$sent) {
+            PrestaShopLogger::addLog('clientalert: no se pudo enviar el aviso del pedido ' . (int) $order->id . ' a ' . $to . '. Revisa la configuración de correo de la tienda.', 2);
         }
     }
 
-    // Exportar estadísticas
-    if (Tools::isSubmit('export_stats')) {
-        $this->exportStatisticsCSV();
+    /* ------------------------------------------------------------------ */
+    /* Página de pedido                                                    */
+    /* ------------------------------------------------------------------ */
+
+    public function hookDisplayAdminOrderTop($params)
+    {
+        return $this->renderOrder($params);
     }
 
-    // Activar alerta para un cliente relacionado
-    if (Tools::isSubmit('activate_alert') && $idCustomer = (int)Tools::getValue('id_customer')) {
-        $alertData = $this->getClientAlertData($idCustomer);
-        if ($this->saveClientAlert(
-            $idCustomer,
-            1, // Activar
-            $this->l('Cliente relacionado con otros clientes problemáticos'),
-            $alertData['ip_address'],
-            $alertData['browser_fingerprint'],
-            $alertData['risk_score'],
-            $alertData['risk_level'],
-            $alertData['risk_factors']
-        )) {
-            $output .= $this->displayConfirmation($this->l('Alerta activada correctamente'));
-        } else {
-            $output .= $this->displayError($this->l('Error al activar la alerta'));
-        }
-    }
-    
-    // Procesar las acciones masivas
-    if (Tools::isSubmit('clientalert_bulk_action')) {
-        $action = Tools::getValue('clientalert_bulk_action');
-        $selectedCustomers = Tools::getValue('clientalert_customer_select', []);
-        
-        if (!empty($selectedCustomers)) {
-            switch ($action) {
-                case 'delete':
-                    foreach ($selectedCustomers as $idCustomer) {
-                        Db::getInstance()->delete('customer_alert', 'id_customer = ' . (int)$idCustomer);
-                    }
-                    $output .= $this->displayConfirmation($this->l('Alertas eliminadas correctamente'));
-                    break;
-                    
-                case 'enable':
-                    foreach ($selectedCustomers as $idCustomer) {
-                        $alertData = $this->getClientAlertData((int)$idCustomer);
-                        $this->saveClientAlert(
-                            (int)$idCustomer, 
-                            1, 
-                            $alertData['alert_message'] ?: $this->l('Cliente marcado con alerta'),
-                            $alertData['ip_address'],
-                            $alertData['browser_fingerprint'],
-                            $alertData['risk_score'],
-                            $alertData['risk_level'],
-                            $alertData['risk_factors']
-                        );
-                    }
-                    $output .= $this->displayConfirmation($this->l('Alertas activadas correctamente'));
-                    break;
-                    
-                case 'disable':
-                    foreach ($selectedCustomers as $idCustomer) {
-                        $alertData = $this->getClientAlertData((int)$idCustomer);
-                        $this->saveClientAlert(
-                            (int)$idCustomer, 
-                            0, 
-                            $alertData['alert_message'],
-                            $alertData['ip_address'],
-                            $alertData['browser_fingerprint'],
-                            $alertData['risk_score'],
-                            $alertData['risk_level'],
-                            $alertData['risk_factors']
-                        );
-                    }
-                    $output .= $this->displayConfirmation($this->l('Alertas desactivadas correctamente'));
-                    break;
-            }
-        } else {
-            $output .= $this->displayError($this->l('No se seleccionaron clientes'));
-        }
-    }
-    
-    // Procesar acción individual
-    if (Tools::isSubmit('clientalert_edit_submit')) {
-        $idCustomer = (int)Tools::getValue('id_customer');
-        $hasAlert = (int)Tools::getValue('has_alert');
-        $alertMessage = pSQL(Tools::getValue('alert_message', ''));
-        $confirmedFraud = Tools::getValue('confirmed_fraud') !== '' ? (int)Tools::getValue('confirmed_fraud') : null;
-        
-        // Obtener datos actuales para mantener la información de riesgo
-        $currentData = $this->getClientAlertData($idCustomer);
-        
-        if (Db::getInstance()->update(
-            'customer_alert',
-            [
-                'has_alert' => $hasAlert,
-                'alert_message' => $alertMessage,
-                'confirmed_fraud' => $confirmedFraud,
-                'date_upd' => date('Y-m-d H:i:s')
-            ],
-            'id_customer = ' . $idCustomer
-        )) {
-            $output .= $this->displayConfirmation($this->l('Alerta actualizada correctamente'));
-        } else {
-            $output .= $this->displayError($this->l('Error al actualizar la alerta'));
-        }
-    }
-    
-    // Procesar la eliminación de alerta
-    if (Tools::isSubmit('clientalert_delete') && $idCustomer = (int)Tools::getValue('id_customer')) {
-        if (Db::getInstance()->delete('customer_alert', 'id_customer = ' . $idCustomer)) {
-            // También eliminamos las relaciones
-            Db::getInstance()->delete('customer_alert_relation', 'id_customer = ' . $idCustomer . ' OR id_related_customer = ' . $idCustomer);
-            $output .= $this->displayConfirmation($this->l('Alerta eliminada correctamente'));
-        } else {
-            $output .= $this->displayError($this->l('Error al eliminar la alerta'));
-        }
-    }
-    
-    // Procesar el formulario de búsqueda y añadir
-    if (Tools::isSubmit('clientalert_search_submit')) {
-        $searchTerm = pSQL(Tools::getValue('client_search'));
-        $this->context->smarty->assign([
-            'search_term' => $searchTerm,
-            'search_results' => $this->searchCustomers($searchTerm)
-        ]);
-    }
-    
-    // Procesar el formulario para añadir nueva alerta
-    if (Tools::isSubmit('clientalert_add_submit')) {
-        $idCustomer = (int)Tools::getValue('add_customer_id');
-        $hasAlert = 1; // Por defecto activamos la alerta al añadir
-        $alertMessage = pSQL(Tools::getValue('add_alert_message', ''));
-        
-        if ($idCustomer) {
-            $ip = Tools::getRemoteAddr();
-            
-            // Analizar riesgo del cliente
-            $customer = new Customer($idCustomer);
-            $riskAnalyzer = new ClientAlertRisk(Db::getInstance(), $this->context);
-            $riskResult = $riskAnalyzer->calculateRiskScore($customer);
-            
-            if ($this->saveClientAlert(
-                $idCustomer, 
-                $hasAlert, 
-                $alertMessage, 
-                $ip,
-                null,
-                $riskResult['score'],
-                $riskResult['risk_level'],
-                implode(', ', $riskResult['factors'])
-            )) {
-                $output .= $this->displayConfirmation($this->l('Alerta añadida correctamente'));
-            } else {
-                $output .= $this->displayError($this->l('Error al añadir la alerta'));
-            }
-        } else {
-            $output .= $this->displayError($this->l('Cliente no válido'));
-        }
-    }
-    
-    // Procesar acción para detectar posibles relaciones
-    if (Tools::isSubmit('detect_relations')) {
-        $autoActivate = Tools::getValue('auto_activate', 1);
-        $confidenceThreshold = (int)Tools::getValue('confidence_threshold', 80);
-        
-        $riskAnalyzer = new ClientAlertRisk(Db::getInstance(), $this->context);
-        $detectedCount = $riskAnalyzer->detectAllCustomerRelations($autoActivate, $confidenceThreshold);
-        
-        $activatedMessage = $autoActivate ? 
-            $this->l(' Se han activado alertas automáticamente para clientes con múltiples relaciones de alta confianza.') : '';
-        
-        $output .= $this->displayConfirmation(
-            sprintf($this->l('Se han analizado relaciones entre clientes: %d conexiones detectadas.'), $detectedCount) . $activatedMessage
-        );
-    }
-    
-    // Procesar la configuración del sistema de alertas
-    if (Tools::isSubmit('clientalert_save_config')) {
-        $emailNotifications = (int)Tools::getValue('email_notifications', 0);
-        $notificationEmail = Tools::getValue('notification_email', '');
-        $minScoreAlert = (int)Tools::getValue('min_score_alert', 30);
-        
-        Configuration::updateValue('CLIENTALERT_EMAIL_NOTIFICATIONS', $emailNotifications);
-        Configuration::updateValue('CLIENTALERT_NOTIFICATION_EMAIL', $notificationEmail);
-        Configuration::updateValue('CLIENTALERT_MIN_SCORE_ALERT', $minScoreAlert);
-        
-        $output .= $this->displayConfirmation($this->l('Configuración guardada correctamente'));
-    }
-    
-    // Cargar estadísticas
-    if (Tools::isSubmit('load_stats')) {
-        require_once dirname(__FILE__).'/classes/ClientAlertStats.php';
-        $statsObj = new ClientAlertStats(Db::getInstance(), $this->context);
-        
-        $generalStats = $statsObj->getGeneralStats();
-        $relationStats = $statsObj->getRelationsStats();
-        $factorStats = $statsObj->getRiskFactorsStats();
-        $geoStats = $statsObj->getGeoDistribution();
-        $trendStats = $statsObj->getAlertTrends();
-        
-        $this->context->smarty->assign([
-            'statsLoaded' => true,
-            'generalStats' => $generalStats,
-            'relationStats' => $relationStats,
-            'factorStats' => $factorStats,
-            'geoStats' => $geoStats,
-            'trendStats' => $trendStats
-        ]);
-        
-        $output .= $this->displayConfirmation($this->l('Estadísticas cargadas correctamente'));
-    }
-    
-    // Obtener todas las alertas con paginación
-    $itemsPerPage = 25;
-    $alertsData = $this->getAllAlerts($currentPage, $itemsPerPage);
-    
-    // Obtener estadísticas de riesgo
-    $riskStats = $this->getRiskStatistics();
-    
-    // Obtener configuración actual
-    $config = [
-        'email_notifications' => (int)Configuration::get('CLIENTALERT_EMAIL_NOTIFICATIONS', 0),
-        'notification_email' => Configuration::get('CLIENTALERT_NOTIFICATION_EMAIL', ''),
-        'min_score_alert' => (int)Configuration::get('CLIENTALERT_MIN_SCORE_ALERT', 30)
-    ];
-    
-    // Comprobar si estamos editando una alerta específica
-    $isEditing = false;
-    $editingAlert = null;
-    
-    if (Tools::isSubmit('clientalert_edit') && $idCustomer = (int)Tools::getValue('id_customer')) {
-        $isEditing = true;
-        $editingAlert = $this->getClientAlertData($idCustomer);
-        $customer = new Customer($idCustomer);
-        $editingAlert['id_customer'] = $idCustomer;
-        $editingAlert['customer_name'] = $customer->firstname . ' ' . $customer->lastname;
-    }
-    
-    // Asignar variables a la plantilla
-    $this->context->smarty->assign([
-        'alerts' => $alertsData,
-        'module_path' => $this->_path,
-        'is_editing' => $isEditing,
-        'editing_alert' => $editingAlert,
-        'risk_stats' => $riskStats['levels'],
-        'risk_factors_stats' => $riskStats['factors'],
-        'high_risk_customers' => $this->getHighRiskCustomers(),
-        'config' => $config,
-        'current_url' => $this->context->link->getAdminLink('AdminModules') . '&configure=' . $this->name . '&tab_module=' . $this->tab . '&module_name=' . $this->name,
-        'link' => $this->context->link,
-        'current_tab' => $currentTab // Mantener la pestaña activa
-    ]);
-    
-    // Renderizar la plantilla
-    $output .= $this->display(__FILE__, 'views/templates/admin/configure.tpl');
-    
-    return $output;
-}
-    
-    /**
-     * Obtiene todas las alertas existentes con paginación
-     */
-    protected function getAllAlerts($page = 1, $itemsPerPage = 25)
+    /** Solo se registra antes de la 1.7.7, donde no existe displayAdminOrderTop */
+    public function hookDisplayAdminOrder($params)
     {
-        $offset = ($page - 1) * $itemsPerPage;
-        
-        $sql = 'SELECT SQL_CALC_FOUND_ROWS ca.*, CONCAT(c.firstname, " ", c.lastname) as customer_name, c.email
-                FROM `' . _DB_PREFIX_ . 'customer_alert` ca
-                LEFT JOIN `' . _DB_PREFIX_ . 'customer` c ON ca.id_customer = c.id_customer
-                ORDER BY ca.date_upd DESC
-                LIMIT ' . (int)$offset . ', ' . (int)$itemsPerPage;
-        
-        $alerts = Db::getInstance()->executeS($sql);
-        
-        $totalItems = Db::getInstance()->getValue('SELECT FOUND_ROWS()');
-        
-        if (!$alerts) {
-            return [
-                'items' => [],
-                'totalItems' => 0,
-                'totalPages' => 0,
-                'currentPage' => 1
-            ];
-        }
-        
-        return [
-            'items' => $alerts,
-            'totalItems' => (int)$totalItems,
-            'totalPages' => ceil($totalItems / $itemsPerPage),
-            'currentPage' => $page
-        ];
+        return $this->hasNewOrderPage() ? '' : $this->renderOrder($params);
     }
-    
-    /**
-     * Obtiene clientes con alto riesgo
-     */
-    protected function getHighRiskCustomers()
+
+    protected function renderOrder($params)
     {
-        $sql = 'SELECT ca.*, CONCAT(c.firstname, " ", c.lastname) as name, c.email, c.date_add
-                FROM `' . _DB_PREFIX_ . 'customer_alert` ca
-                JOIN `' . _DB_PREFIX_ . 'customer` c ON ca.id_customer = c.id_customer
-                WHERE ca.risk_score > 20
-                ORDER BY ca.risk_score DESC
-                LIMIT 20';
-        
-        $customers = Db::getInstance()->executeS($sql);
-        
-        if (!$customers) {
-            return [];
+        $idOrder = isset($params['id_order']) ? (int) $params['id_order'] : (int) Tools::getValue('id_order');
+        if (self::$orderShown || !$idOrder || !$this->ensureReady()) {
+            return '';
         }
-        
-        return $customers;
+        $order = new Order($idOrder);
+        $customer = new Customer((int) $order->id_customer);
+        if (!Validate::isLoadedObject($order) || !Validate::isLoadedObject($customer)) {
+            return '';
+        }
+        self::$orderShown = true;
+
+        $canEdit = $this->canEdit('AdminOrders');
+        $message = '';
+        if (Tools::isSubmit('clientalert_order')) {
+            $message = $canEdit
+                ? $this->processOrder($order, $customer, Tools::getValue('clientalert_order'))
+                : $this->displayError($this->l('No se ha guardado: tu perfil no tiene permiso para modificar pedidos.'));
+        }
+
+        $alert = ClientAlertStore::getOrderAlert($idOrder);
+        $note = ClientAlertStore::getNote($customer->id);
+        if (empty($note['has_alert'])) {
+            $note = ClientAlertStore::getNoteByEmail($customer->email, 'has_alert');
+        }
+        if (!$alert && !$note && $message === '') {
+            return '';
+        }
+
+        $this->context->smarty->assign(array(
+            'ca_message' => $message,
+            'ca_note' => $note ? $this->presentNote($note) : array(),
+            'ca_alert' => $alert ? $this->presentAlert($alert) : array(),
+            'ca_can_edit' => $canEdit,
+            'ca_action' => $_SERVER['REQUEST_URI'],
+        ));
+
+        return $this->display(__FILE__, 'views/templates/admin/order.tpl');
     }
-    
-    /**
-     * Obtiene estadísticas de riesgo
-     */
-    protected function getRiskStatistics()
+
+    protected function processOrder($order, $customer, $action)
     {
-        // Estadísticas por nivel de riesgo
-        $sql = 'SELECT 
-                SUM(CASE WHEN risk_level = "alto" THEN 1 ELSE 0 END) as high,
-                SUM(CASE WHEN risk_level = "medio" THEN 1 ELSE 0 END) as medium,
-                SUM(CASE WHEN risk_level = "bajo" THEN 1 ELSE 0 END) as low,
-                SUM(CASE WHEN risk_level = "ninguno" OR risk_level IS NULL OR risk_level = "" THEN 1 ELSE 0 END) as none
-                FROM `' . _DB_PREFIX_ . 'customer_alert`';
-        
-        $levelStats = Db::getInstance()->getRow($sql);
-        
-        if (!$levelStats) {
-            $levelStats = [
-                'high' => 0,
-                'medium' => 0,
-                'low' => 0,
-                'none' => 0
-            ];
+        $alert = ClientAlertStore::getOrderAlert($order->id);
+        if (!$alert) {
+            return $this->displayError($this->l('No se ha guardado: este pedido ya no tiene ningún aviso.'));
         }
-        
-        // Factores de riesgo más comunes
-        $factorsStats = [];
-        
-        $sql = 'SELECT risk_factors FROM `' . _DB_PREFIX_ . 'customer_alert` 
-                WHERE risk_factors IS NOT NULL AND risk_factors != ""';
-        
-        $results = Db::getInstance()->executeS($sql);
-        
-        if ($results) {
-            $allFactors = [];
-            
-            foreach ($results as $row) {
-                $factors = explode(', ', $row['risk_factors']);
-                foreach ($factors as $factor) {
-                    $factor = trim($factor);
-                    if (!empty($factor)) {
-                        if (!isset($allFactors[$factor])) {
-                            $allFactors[$factor] = 0;
-                        }
-                        $allFactors[$factor]++;
-                    }
+        $idEmployee = (int) $this->context->employee->id;
+        $note = ClientAlertStore::getNote($customer->id);
+        switch ($action) {
+            case 'ok':
+                $ok = ClientAlertStore::setOrderStatus($order->id, ClientAlertStore::REVIEWED, $idEmployee);
+                $text = $this->l('Pedido revisado.');
+                break;
+            case 'trust':
+                $ok = ClientAlertStore::setOrderStatus($order->id, ClientAlertStore::REVIEWED, $idEmployee)
+                    && ClientAlertStore::saveNote($customer->id, false, isset($note['reason']) ? $note['reason'] : 'otro', isset($note['alert_message']) ? $note['alert_message'] : '', true, $idEmployee);
+                $text = $this->l('Pedido revisado. Este cliente ya no generará avisos automáticos.');
+                break;
+            case 'mark':
+                $text = array();
+                foreach ($this->describe($alert['signals']) as $line) {
+                    $text[] = $line['text'];
                 }
-            }
-            
-            // Ordenar por frecuencia
-            arsort($allFactors);
-            
-            // Tomar los 10 más comunes
-            $factorsStats = array_slice($allFactors, 0, 10, true);
-        }
-        
-        return [
-            'levels' => $levelStats,
-            'factors' => $factorsStats
-        ];
-    }
-    
-    /**
-     * Busca clientes por nombre o email
-     */
-    protected function searchCustomers($term)
-    {
-        $sql = 'SELECT c.id_customer, CONCAT(c.firstname, " ", c.lastname) as name, c.email
-                FROM `' . _DB_PREFIX_ . 'customer` c
-                WHERE c.active = 1 
-                AND (
-                    c.firstname LIKE "%' . pSQL($term) . '%"
-                    OR c.lastname LIKE "%' . pSQL($term) . '%"
-                    OR c.email LIKE "%' . pSQL($term) . '%"
-                )
-                LIMIT 10';
-        
-        return Db::getInstance()->executeS($sql);
-    }
-    
-    /**
-     * Obtiene la clase CSS para un nivel de riesgo
-     */
-    public function getRiskLevelClass($level)
-    {
-        switch ($level) {
-            case 'alto':
-                return 'danger';
-            case 'medio':
-                return 'warning';
-            case 'bajo':
-                return 'info';
+                $content = trim((isset($note['alert_message']) ? $note['alert_message'] . ' ' : '')
+                    . sprintf($this->l('Marcado desde el pedido nº %d.'), (int) $order->id) . ' ' . implode(' ', $text));
+                $ok = ClientAlertStore::setOrderStatus($order->id, ClientAlertStore::PROBLEM, $idEmployee)
+                    && ClientAlertStore::saveNote($customer->id, true, 'fraude', $content, false, $idEmployee);
+                $text = $this->l('Cliente marcado. Puedes cambiar el motivo y la nota en su ficha.');
+                break;
             default:
-                return 'secondary';
+                return '';
         }
+
+        return $ok
+            ? $this->displayConfirmation($text)
+            : $this->displayError($this->l('No se ha podido guardar en la base de datos: ') . Tools::safeOutput(Db::getInstance()->getMsgError()));
+    }
+
+    protected function presentNote(array $note)
+    {
+        $reasons = $this->getReasons();
+        $note['reason_label'] = isset($reasons[$note['reason']]) ? $reasons[$note['reason']] : $note['reason'];
+        $note['date'] = $this->formatDate($note['date_upd']);
+        $note['url'] = $this->customerUrl($note['id_customer']);
+
+        return $note;
+    }
+
+    protected function presentAlert(array $alert)
+    {
+        $alert['lines'] = $this->describe($alert['signals']);
+        foreach ($alert['lines'] as &$line) {
+            $line['url'] = $line['id_customer'] ? $this->customerUrl($line['id_customer']) : '';
+        }
+        unset($line);
+        $alert['status'] = (int) $alert['status'];
+        $alert['date'] = $this->formatDate($alert['status'] === ClientAlertStore::PENDING ? $alert['date_add'] : $alert['date_upd']);
+
+        return $alert;
+    }
+
+    protected function formatDate($date)
+    {
+        return date('d/m/Y H:i', strtotime($date));
+    }
+
+    protected function customerUrl($idCustomer)
+    {
+        return $this->context->link->getAdminLink('AdminCustomers', true, array(), array('viewcustomer' => 1, 'id_customer' => (int) $idCustomer));
+    }
+
+    protected function canEdit($tab)
+    {
+        $employee = $this->context->employee;
+
+        return $employee && $employee->id
+            && ($employee->isSuperAdmin() || Access::isGranted('ROLE_MOD_TAB_' . strtoupper($tab) . '_UPDATE', $employee->id_profile));
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Listado de pedidos                                                  */
+    /* ------------------------------------------------------------------ */
+
+    protected function listCase()
+    {
+        return "CASE WHEN clal.has_alert = 1 THEN '" . pSQL($this->l('Cliente marcado')) . "'
+            WHEN clao.status = " . ClientAlertStore::PROBLEM . " THEN '" . pSQL($this->l('Problema')) . "'
+            WHEN clao.status = " . ClientAlertStore::PENDING . " THEN '" . pSQL($this->l('Revisar')) . "' ELSE '' END";
+    }
+
+    /** 1.7.7 en adelante */
+    public function hookActionOrderGridDefinitionModifier($params)
+    {
+        if (!$this->ensureReady()) {
+            return;
+        }
+        // La clase cambió de sitio en la 8.1
+        $class = 'PrestaShop\\PrestaShop\\Core\\Grid\\Column\\Type\\Common\\DataColumn';
+        if (!class_exists($class)) {
+            $class = 'PrestaShop\\PrestaShop\\Core\\Grid\\Column\\Type\\DataColumn';
+        }
+        $column = new $class('clientalert');
+        $column->setName($this->l('Alerta'))->setOptions(array('field' => 'clientalert', 'sortable' => false));
+        $columns = $params['definition']->getColumns();
+        try {
+            $columns->addAfter('reference', $column);
+        } catch (Exception $e) {
+            // Otro módulo ha quitado la columna de referencia
+            $columns->add($column);
+        }
+    }
+
+    public function hookActionOrderGridQueryBuilderModifier($params)
+    {
+        if (!$this->ensureReady()) {
+            return;
+        }
+        $params['search_query_builder']
+            ->addSelect($this->listCase() . ' AS clientalert')
+            ->leftJoin('o', _DB_PREFIX_ . 'customer_alert', 'clal', 'clal.id_customer = o.id_customer')
+            ->leftJoin('o', _DB_PREFIX_ . 'customer_alert_order', 'clao', 'clao.id_order = o.id_order');
+    }
+
+    /** Antes de la 1.7.7 */
+    public function hookActionAdminOrdersListingFieldsModifier($params)
+    {
+        if (!$this->ensureReady()) {
+            return;
+        }
+        if (isset($params['fields'])) {
+            $params['fields']['clientalert'] = array(
+                'title' => $this->l('Alerta'),
+                'search' => false,
+                'orderby' => false,
+                'havingFilter' => true,
+            );
+        }
+        if (array_key_exists('select', $params)) {
+            $params['select'] = rtrim((string) $params['select'], ", \n\t") . ', ' . $this->listCase() . ' AS clientalert';
+            $params['join'] .= ' LEFT JOIN `' . _DB_PREFIX_ . 'customer_alert` clal ON clal.`id_customer` = a.`id_customer`
+                LEFT JOIN `' . _DB_PREFIX_ . 'customer_alert_order` clao ON clao.`id_order` = a.`id_order`';
+        }
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Ficha del cliente                                                   */
+    /* ------------------------------------------------------------------ */
+
+    public function hookDisplayAdminCustomers($params)
+    {
+        $idCustomer = isset($params['id_customer']) ? (int) $params['id_customer'] : 0;
+        if (!$idCustomer || !$this->ensureReady()) {
+            return '';
+        }
+
+        $reasons = $this->getReasons();
+        $canEdit = $this->canEdit('AdminCustomers');
+        $message = '';
+        if (Tools::isSubmit('clientalert_save')) {
+            $reason = Tools::getValue('clientalert_reason');
+            $state = Tools::getValue('clientalert_state');
+            if (!$canEdit) {
+                $message = $this->displayError($this->l('No se ha guardado: tu perfil no tiene permiso para modificar clientes.'));
+            } elseif (ClientAlertStore::saveNote(
+                $idCustomer,
+                $state === 'marked',
+                isset($reasons[$reason]) ? $reason : 'otro',
+                Tools::substr(trim((string) Tools::getValue('clientalert_message')), 0, 1000),
+                $state === 'trusted',
+                (int) $this->context->employee->id
+            )) {
+                $message = $this->displayConfirmation($this->l('Nota guardada.'));
+            } else {
+                $message = $this->displayError($this->l('No se ha podido guardar en la base de datos: ') . Tools::safeOutput(Db::getInstance()->getMsgError()));
+            }
+        }
+
+        $note = ClientAlertStore::getNote($idCustomer);
+        $this->context->smarty->assign(array(
+            'ca_message' => $message,
+            'ca_note' => $note ? $this->presentNote($note) : array(),
+            'ca_reasons' => $reasons,
+            'ca_can_edit' => $canEdit,
+            'ca_action' => $_SERVER['REQUEST_URI'],
+        ));
+
+        return $this->display(__FILE__, 'views/templates/admin/customer.tpl');
+    }
+
+    /** Al borrar un cliente se borran también sus notas y avisos */
+    public function hookActionObjectCustomerDeleteAfter($params)
+    {
+        if (isset($params['object']) && (int) $params['object']->id && $this->ensureReady()) {
+            ClientAlertStore::deleteCustomer((int) $params['object']->id);
+        }
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Actualizaciones                                                     */
+    /* ------------------------------------------------------------------ */
+
+    /** Aviso periódico al servidor de actualizaciones (solo en el back-office) */
+    public function hookActionAdminControllerSetMedia($params)
+    {
+        $this->getUpdater()->maybePing();
+    }
+
+    /** PS 8.1+: la versión nueva aparece en Gestor de módulos > Actualizaciones */
+    public function hookActionListModules($params)
+    {
+        return $this->getUpdater()->getNativeModuleList();
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Configuración                                                       */
+    /* ------------------------------------------------------------------ */
+
+    /** URL completa de la configuración: en PS 9 solo la ruta Symfony admite POST */
+    protected function getModuleUrl()
+    {
+        if (version_compare(_PS_VERSION_, '9.0.0', '>=')) {
+            return $this->context->link->getAdminLink('AdminModules', true, array(
+                'route' => 'admin_module_configure_action',
+                'module_name' => $this->name,
+            ));
+        }
+
+        return Tools::getShopDomainSsl(true) . __PS_BASE_URI__ . basename(_PS_ADMIN_DIR_)
+            . '/index.php?controller=AdminModules&configure=' . $this->name . '&token=' . Tools::getAdminTokenLite('AdminModules');
+    }
+
+    public function getContent()
+    {
+        $updater = $this->getUpdater();
+        $output = $updater->processRequest();
+
+        if (!$this->ensureReady()) {
+            return $output . $this->displayError($this->l('No se han podido preparar las tablas del módulo: ') . Tools::safeOutput(Db::getInstance()->getMsgError()))
+                . $updater->renderPanel();
+        }
+        $this->registerOwnHooks();
+
+        if (Tools::isSubmit('clientalert_config')) {
+            $output .= $this->processConfig();
+        }
+
+        $pending = array();
+        foreach (ClientAlertStore::getPendingOrders(50) as $row) {
+            $row = $this->presentAlert($row);
+            $row['url'] = $this->context->link->getAdminLink('AdminOrders', true, array(), array('vieworder' => 1, 'id_order' => (int) $row['id_order']));
+            $pending[] = $row;
+        }
+        $this->context->smarty->assign(array(
+            'ca_pending' => $pending,
+            'ca_marked' => array_map(array($this, 'presentNote'), ClientAlertStore::getMarked(200)),
+        ));
+        $body = $this->display(__FILE__, 'views/templates/admin/lists.tpl') . $this->renderForm();
+
+        $info = $updater->getInfo();
+        $panel = $updater->renderPanel();
+
+        return !empty($info['update_available']) ? $output . $panel . $body : $output . $body . $panel;
+    }
+
+    protected function processConfig()
+    {
+        $mailTo = trim((string) Tools::getValue('mail_to'));
+        if ($mailTo !== '' && !Validate::isEmail($mailTo)) {
+            return $this->displayError(sprintf($this->l('No se ha guardado: «%s» no es un correo válido.'), Tools::safeOutput($mailTo)));
+        }
+        $cfg = array(
+            'mail_to' => $mailTo,
+            'amount' => max(0, (float) str_replace(',', '.', (string) Tools::getValue('amount'))),
+            'days' => max(1, (int) Tools::getValue('days')),
+        );
+        foreach (array('auto', 'countries', 'mail') as $key) {
+            $cfg[$key] = Tools::getValue($key) ? 1 : 0;
+        }
+        foreach (array('accounts', 'failed', 'burst') as $key) {
+            $cfg[$key] = max(0, (int) Tools::getValue($key));
+        }
+        foreach (array('states', 'groups') as $key) {
+            $value = Tools::getValue($key);
+            $cfg[$key] = is_array($value) ? array_values(array_map('intval', $value)) : array();
+        }
+
+        return $this->saveConfig($cfg)
+            ? $this->displayConfirmation($this->l('Ajustes guardados.'))
+            : $this->displayError($this->l('No se han podido guardar los ajustes en la base de datos.'));
+    }
+
+    protected function renderForm()
+    {
+        $idLang = (int) $this->context->language->id;
+        $switch = array(
+            array('id' => 'on', 'value' => 1, 'label' => $this->l('Sí')),
+            array('id' => 'off', 'value' => 0, 'label' => $this->l('No')),
+        );
+        $zero = ' ' . $this->l('Con 0 no se comprueba.');
+        $strong = $this->l('Avisa por sí solo.') . ' ';
+        $weak = $this->l('Señal leve: solo avisa si coincide con otra.') . ' ';
+
+        $form = array('form' => array(
+            'legend' => array('title' => $this->l('Ajustes'), 'icon' => 'icon-cogs'),
+            'input' => array(
+                array('type' => 'switch', 'name' => 'auto', 'label' => $this->l('Detección automática'), 'is_bool' => true, 'values' => $switch,
+                    'desc' => $this->l('Revisa cada pedido nuevo y avisa si es dudoso. No bloquea la compra ni marca al cliente. También compara sus datos con los de los clientes marcados.')),
+                array('type' => 'text', 'name' => 'accounts', 'label' => $this->l('Correos distintos con el mismo DNI o teléfono'), 'class' => 'fixed-width-sm',
+                    'desc' => $strong . $this->l('A partir de cuántos correos avisar.') . $zero),
+                array('type' => 'text', 'name' => 'days', 'label' => $this->l('Periodo para contar esos correos'), 'class' => 'fixed-width-sm', 'suffix' => $this->l('días')),
+                array('type' => 'text', 'name' => 'failed', 'label' => $this->l('Pedidos anteriores que acabaron mal'), 'class' => 'fixed-width-sm',
+                    'desc' => $strong . $this->l('Cuenta los del último año con el mismo correo.') . $zero),
+                array('type' => 'select', 'name' => 'states[]', 'label' => $this->l('Estados que cuentan como «acabó mal»'), 'multiple' => true, 'class' => 'chosen',
+                    'desc' => $this->l('Si tienes un estado para paquetes rechazados o devueltos, añádelo.'),
+                    'options' => array('query' => OrderState::getOrderStates($idLang), 'id' => 'id_order_state', 'name' => 'name')),
+                array('type' => 'text', 'name' => 'amount', 'label' => $this->l('Primer pedido de importe alto'), 'class' => 'fixed-width-sm', 'suffix' => $this->l('IVA incl.'),
+                    'desc' => $weak . $this->l('En la moneda principal de la tienda.') . $zero),
+                array('type' => 'text', 'name' => 'burst', 'label' => $this->l('Pedidos en 24 horas'), 'class' => 'fixed-width-sm', 'desc' => $weak . $zero),
+                array('type' => 'switch', 'name' => 'countries', 'label' => $this->l('País de entrega distinto al de facturación'), 'is_bool' => true, 'values' => $switch, 'desc' => $weak),
+                array('type' => 'select', 'name' => 'groups[]', 'label' => $this->l('Grupos que no se revisan'), 'multiple' => true, 'class' => 'chosen',
+                    'desc' => $this->l('Por ejemplo, revendedores o el cliente del TPV. Se mira el grupo predeterminado del cliente.'),
+                    'options' => array('query' => Group::getGroups($idLang), 'id' => 'id_group', 'name' => 'name')),
+                array('type' => 'switch', 'name' => 'mail', 'label' => $this->l('Avisar por correo'), 'is_bool' => true, 'values' => $switch,
+                    'desc' => $this->l('Cuando entra un pedido dudoso o de un cliente marcado.')),
+                array('type' => 'text', 'name' => 'mail_to', 'label' => $this->l('Correo para los avisos'), 'class' => 'fixed-width-xxl',
+                    'desc' => $this->l('Vacío: el correo de la tienda.')),
+            ),
+            'submit' => array('title' => $this->l('Guardar')),
+        ));
+
+        $values = $this->getConfig();
+        $values['states[]'] = $values['states'];
+        $values['groups[]'] = $values['groups'];
+
+        $helper = new HelperForm();
+        $helper->module = $this;
+        $helper->name_controller = $this->name;
+        $helper->submit_action = 'clientalert_config';
+        $helper->currentIndex = $this->getModuleUrl();
+        $helper->token = Tools::getAdminTokenLite('AdminModules');
+        $helper->default_form_language = $idLang;
+        $helper->tpl_vars = array('fields_value' => $values, 'languages' => $this->context->controller->getLanguages(), 'id_language' => $idLang);
+
+        return $helper->generateForm(array($form));
     }
 }

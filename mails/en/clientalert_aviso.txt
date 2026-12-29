@@ -1,0 +1,10 @@
+Check this order before shipping it
+
+Order: {pedido} ({referencia})
+Customer: {cliente}, {correo}
+
+{motivos_txt}
+
+Open it in the shop back office to review it.
+
+{shop_name}

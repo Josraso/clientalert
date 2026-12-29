@@ -1,0 +1,10 @@
+Revisa este pedido antes de enviarlo
+
+Pedido: {pedido} ({referencia})
+Cliente: {cliente}, {correo}
+
+{motivos_txt}
+
+Ábrelo en el panel de la tienda para revisarlo.
+
+{shop_name}
